@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MY FINANCE tests</title>
+<body style="background:#050806;color:#F4F7F5;font:16px system-ui;padding:16px">
+<h1 id="sum">Running… (serve over http, not file://)</h1>
+<ul id="list"></ul>
+<script type="module">
+import { balances, totals, position, toPaise, cycleFor, validate, loanOutstanding } from './js/ledger.js';
+import { allocate, labelBalance, previewSettlement } from './js/splits.js';
+import { toExcelRupees, fromExcelRupees, SHEET_COLUMNS, createWorkbook, parseWorkbook } from './js/excel.js';
+import { mergeRecords, mergeSettings } from './js/sync.js';
+import { rangeFor, reportSummary, categoryBreakdown, dailyBreakdown, monthlyBreakdown, topExpenses, previousRange, monthlyPosition } from './js/reporting.js';
+import { getBudget, setBudget, budgetSettings, applyBudgetSettings } from './js/budgets.js';
+import { istDate, dueNow, windowTransactions, streakStats, monthGrid, reminderICS, addDays } from './js/checkin.js';
+import { hsvToHex, hexToHsv, contrastText } from './js/theme.js';
+
+const R = n => n * 100;
+const A = [{ id: 'a1', type: 'bank', opening_balance: R(50000) }, { id: 'a2', type: 'bank', opening_balance: 0 },
+  { id: 'c1', type: 'card', opening_balance: 0 }];
+let n = 0;
+const tx = (type, rupees, more = {}) => ({ id: 't' + String(++n).padStart(3, '0'), type, amount: R(rupees),
+  date: '2026-12-01', account_id: 'a1', ...more });
+const split = (total, mine, label_id = 'room', more = {}) => tx('expense', total, { my_share: R(mine), label_id, ...more });
+const got = (amount, label_id = 'room') => tx('split_received', amount, { label_id });
+
+let pass = 0, fail = 0;
+function test(name, fn) {
+  let error;
+  try { fn(); pass++; } catch (e) { error = e; fail++; }
+  const li = document.createElement('li');
+  li.textContent = (error ? 'FAIL ' : 'PASS ') + name + (error ? ': ' + error.message : '');
+  document.getElementById('list').append(li);
+}
+const eq = (actual, expected) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected))
+    throw new Error(`expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+};
+const owed = (t, label, m) => labelBalance(allocate(t, m), label).owedToMe;
+
+test('1. split paid by me', () => {
+  const t = [split(300, 100)];
+  eq([balances(A, t).a1, totals(t).expense, owed(t)], [R(49700), R(100), R(200)]);
+});
+test('2. repayment is not income', () => {
+  const t = [split(300, 100), got(200)];
+  eq([balances(A, t).a1, totals(t).expense, totals(t).income, owed(t)], [R(49900), R(100), 0, 0]);
+});
+test('3. partial payment', () => {
+  const s = allocate([split(200, 100), got(50)]).splits[0];
+  eq([s.status, s.pending, s.received], ['partial', R(50), R(50)]);
+});
+test('4. labels are independent', () => {
+  const t = [split(300, 100), split(200, 100, 'friends'), got(200)];
+  eq([owed(t, 'room'), owed(t, 'friends')], [0, R(100)]);
+});
+test('5. lump sum clears oldest first', () => {
+  const t = [split(300, 100), split(300, 150, 'room', { date: '2026-12-02' })];
+  eq(previewSettlement(t, [], { label_id: 'room', amount: R(300), date: '2026-12-03' }).map(a => a.amount), [R(200), R(100)]);
+  eq(owed([...t, got(300)]), R(50));
+});
+test('6. card purchase then bill payment', () => {
+  const t = [tx('expense', 1000, { account_id: 'c1' }), tx('card_payment', 1000, { to_account_id: 'c1' })];
+  eq([totals(t).expense, balances(A, t).c1, balances(A, t).a1], [R(1000), 0, R(49000)]);
+});
+test('7. transfer is neutral', () => {
+  const t = [tx('transfer', 500, { to_account_id: 'a2' })];
+  eq([totals(t).income, totals(t).expense, balances(A, t).a2], [0, 0, R(500)]);
+});
+test('overpayment becomes credit, used by the next split', () => {
+  const t = [split(300, 100), got(250)];
+  eq([labelBalance(allocate(t)).theirCredit, position(A, t).netPosition], [R(50), R(49900)]);
+  eq(owed([...t, split(200, 100, 'room', { date: '2026-12-05' })]), R(50));
+});
+test('manual allocation is kept; deleting its split frees the money', () => {
+  const s1 = split(300, 100), s2 = split(300, 150, 'room', { date: '2026-12-02' }), p = got(150);
+  const m = [{ payment_txn_id: p.id, split_id: s2.id, amount: R(150), manual: true }];
+  eq(allocate([s1, s2, p], m).splits.map(s => s.pending), [R(200), 0]);
+  eq(owed([s1, { ...s2, deleted: true }, p], 'room', m), R(50));
+});
+test('write-off becomes my expense', () => {
+  const s = split(200, 100), w = tx('write_off', 100, { label_id: 'room' });
+  const m = [{ payment_txn_id: w.id, split_id: s.id, amount: R(100), manual: true }];
+  eq([totals([s, w], m).expense, allocate([s, w], m).splits[0].status], [R(200), 'written_off']);
+});
+test('they paid, then net off', () => {
+  const t = [split(300, 100), split(160, 80, 'room', { account_id: null })];
+  eq([labelBalance(allocate(t)).iOwe, balances(A, t).a1], [R(80), R(49700)]);
+  const b = labelBalance(allocate([...t, tx('net_off', 80, { label_id: 'room' })]));
+  eq([b.owedToMe, b.iOwe], [R(120), 0]);
+});
+test('refund, EMI and loan outstanding', () => {
+  const t = [tx('expense', 500), tx('refund', 100), tx('emi', 1000, { loan_id: 'l1', interest: R(200) })];
+  eq([totals(t).expense, totals(t).loanOutgo, loanOutstanding({ id: 'l1', outstanding: R(5000) }, t)], [R(400), R(1000), R(4200)]);
+});
+test('card limit and statement metadata remain account fields', () => {
+  const card = { id: 'c1', type: 'card', opening_balance: R(2500), limit: R(50000), statement_day: 12, due_day: 2 };
+  eq([balances([card], []).c1, card.limit, card.statement_day, card.due_day], [R(2500), R(50000), 12, 2]);
+});
+test('card bill payment reduces dues and bank balance without a second expense', () => {
+  const t = [tx('expense', 1000, { account_id: 'c1' }), tx('card_payment', 400, { account_id: 'a1', to_account_id: 'c1' })];
+  eq([balances(A, t).c1, balances(A, t).a1, totals(t).expense, totals(t).income], [R(600), R(49600), R(1000), 0]);
+});
+test('loan EMI separates interest from principal reduction', () => {
+  const loan = { id: 'loan-1', outstanding: R(10000) };
+  const t = [tx('emi', 1200, { loan_id: loan.id, interest: R(200) })];
+  eq([loanOutstanding(loan, t), totals(t).loanOutgo, balances(A, t).a1], [R(9000), R(1200), R(48800)]);
+});
+test('Excel rupee conversion preserves paise', () => {
+  eq([toExcelRupees(123456), fromExcelRupees(1234.56), fromExcelRupees(0.29)], [1234.56, 123456, 29]);
+});
+test('Excel workbook declares all ten specification sheets', () => {
+  eq(Object.keys(SHEET_COLUMNS), ['Transactions','Splits','Allocations','Accounts','Loans','Categories','Labels','CheckIns','Settings','Summary']);
+  eq(SHEET_COLUMNS.CheckIns,['id','date','time','result','created_at','updated_at']);
+  eq(SHEET_COLUMNS.Transactions.includes('my_share') && SHEET_COLUMNS.Allocations.includes('manual'), true);
+});
+
+test('GitHub merge keeps independent offline records from both devices', () => {
+  const merged = mergeRecords({ transactions:[{id:'local-1',updated_at:'2026-12-23T10:00:00Z'}], accounts:[],labels:[],allocations:[],loans:[] }, { transactions:[{id:'remote-1',updated_at:'2026-12-23T09:00:00Z'}] });
+  eq(merged.transactions.map(x=>x.id).sort(), ['local-1','remote-1']);
+});
+test('GitHub merge selects the newest edit and preserves deletion markers', () => {
+  const merged = mergeRecords({ transactions:[{id:'same',note:'new',updated_at:'2026-12-23T11:00:00Z'},{id:'gone',deleted:true,updated_at:'2026-12-23T11:00:00Z'}],accounts:[],labels:[],allocations:[],loans:[] }, { transactions:[{id:'same',note:'old',updated_at:'2026-12-23T10:00:00Z'}] });
+  eq([merged.transactions.find(x=>x.id==='same').note,merged.transactions.find(x=>x.id==='gone').deleted], ['new',true]);
+});
+test('GitHub settings merge selects the most recently changed setting', () => {
+  const merged = mergeSettings([{key:'theme',value:'white',updated_at:'2026-12-23T11:00:00Z'}],[{key:'theme',value:'black',updated_at:'2026-12-23T10:00:00Z'}]);
+  eq(merged[0].value,'white');
+});
+
+test('reporting period handles week, month and reversed custom dates', () => {
+  eq(rangeFor('week','2026-12-23'),{from:'2026-12-21',to:'2026-12-27'});
+  eq(rangeFor('month','2026-12-23'),{from:'2026-12-01',to:'2026-12-31'});
+  eq(rangeFor('custom','2026-12-23','2026-12-20','2026-12-10'),{from:'2026-12-10',to:'2026-12-20'});
+});
+test('report summaries preserve split my-share and exclude transfers', () => {
+  const t=[split(300,100),tx('income',500),tx('transfer',200,{to_account_id:'a2'})];
+  const r=reportSummary(t,[],'2026-12-01','2026-12-31');
+  eq([r.income,r.expense,r.saved],[R(500),R(100),R(400)]);
+});
+test('category, daily, monthly and top expense reports aggregate correctly', () => {
+  const t=[tx('expense',300,{category_id:'Food'}),tx('expense',200,{category_id:'Fuel',date:'2026-12-02'}),tx('income',500)];
+  eq(categoryBreakdown(t,[],'2026-12-01','2026-12-31').map(x=>x.category),['Food','Fuel']);
+  eq(dailyBreakdown(t,[],'2026-12-01','2026-12-02').map(x=>x.expense),[R(300),R(200)]);
+  eq(monthlyBreakdown(t,[],'2026-12-23').length,6);
+  eq(topExpenses(t,'2026-12-01','2026-12-31')[0].amount,R(300));
+});
+test('previous period and month-end position trend are calculated', () => {
+  eq(previousRange('week',{from:'2026-12-21',to:'2026-12-27'}),{from:'2026-12-14',to:'2026-12-20'});
+  const trend=monthlyPosition(A,[],[],'2026-12-23');
+  eq([trend.length,trend[5].available,trend[5].cardDues],[6,R(50000),0]);
+});
+test('monthly budgets persist as paise and preserve clear markers for sync', () => {
+  setBudget('Food',R(12000));
+  eq(getBudget('Food'),R(12000));
+  const rows=budgetSettings();eq(rows.find(x=>x.key==='budget:expense:Food').value,String(R(12000)));
+  applyBudgetSettings([{key:'budget:expense:Food',value:String(R(9000)),updated_at:'2026-12-23T12:00:00Z'}]);
+  eq(getBudget('Food'),R(9000));
+  setBudget('Food',0);eq(getBudget('Food'),0);eq(budgetSettings().find(x=>x.key==='budget:expense:Food').value,'0');
+});
+
+test('check-in date and reminder use India time', () => {
+  eq(addDays('2026-12-31',1),'2027-01-01');
+  eq(dueNow('14:00',new Date('2026-12-23T08:30:00Z')),true);
+  eq(dueNow('14:00',new Date('2026-12-23T07:00:00Z')),false);
+  eq(reminderICS('14:00').includes('TZID=Asia/Kolkata'),true);
+});
+test('check-in streaks preserve missed days', () => {
+  const rows=[{date:'2026-12-20'},{date:'2026-12-21'},{date:'2026-12-23'}];
+  eq(streakStats(rows,'2026-12-23'),{current:1,best:2});
+  eq(monthGrid(2026,12,rows,'2026-12-23').find(x=>x.date==='2026-12-22').status,'missed');
+});
+test('check-in window includes evening entries created after last review', () => {
+  const rows=[{date:'2026-12-22',created_at:'2026-12-22T08:30:00.000Z'}];
+  const txs=[{date:'2026-12-22',created_at:'2026-12-22T09:00:00.000Z'},{date:'2026-12-22',created_at:'2026-12-22T18:00:00.000Z'},{date:'2026-12-23',created_at:'2026-12-23T04:00:00.000Z'}];
+  eq(windowTransactions(txs,rows,'2026-12-23').items.length,3);
+});
+test('custom theme HSV and contrast helpers', () => {
+  eq([hsvToHex(0,100,100),hsvToHex(120,100,100),hexToHsv('#ff0000').h,contrastText('#ffffff'),contrastText('#000000')],['#ff0000','#00ff00',0,'#07110a','#ffffff']);
+});
+
+test('amounts, cycles and validation', () => {
+  eq([toPaise('1,234.5'), toPaise('0.29')], [123450, 29]);
+  let refused = false;
+  try { toPaise('98433486345348660'); } catch { refused = true; }
+  eq(refused, true);
+  eq(cycleFor('2027-01-03', 25), { from: '2026-12-25', to: '2027-01-24' });
+  eq(cycleFor('2026-12-23'), { from: '2026-12-01', to: '2026-12-31' });
+  eq(validate(split(100, 200)), 'My share must be between 0 and the total');
+});
+
+if (globalThis.XLSX?.utils) test('Excel workbook export/import round-trip preserves integer paise', () => {
+  const sample = {
+    accounts:[{id:'a1',name:'Main bank',type:'bank',opening_balance:5000000,updated_at:'2026-12-23T00:00:00.000Z'}],
+    transactions:[{id:'t1',date:'2026-12-23',type:'expense',amount:123456,account_id:'a1',category_id:'Food',created_at:'2026-12-23T00:00:00.000Z',updated_at:'2026-12-23T00:00:00.000Z',deleted:false}],
+    labels:[], allocations:[], loans:[]
+  };
+  const wb=createWorkbook(sample);
+  const bytes=XLSX.write(wb,{bookType:'xlsx',type:'array'});
+  const restored=parseWorkbook(bytes).records;
+  eq([restored.accounts[0].opening_balance,restored.transactions[0].amount,restored.transactions[0].date], [5000000,123456,'2026-12-23']);
+});
+
+document.getElementById('sum').textContent = `${pass} passed, ${fail} failed`;
+</script>
+</body>
+</html>

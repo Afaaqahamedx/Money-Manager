@@ -1,0 +1,15 @@
+:root{color-scheme:dark;--bg:#050806;--text:#f4f7f5;--muted:#c3cec7;--accent:#22c55e;--on-accent:#03140a;
+--frost:#fff;--veil:#000;--edge:rgba(255,255,255,.14);--solid:#1a211d;--radius:26px;--blur:24px;--tint:10%;--dim:30%;
+--income:#4ade80;--expense:#ff7a70;--pending:#fbbf24;
+--wall:radial-gradient(circle at 82% 14%,transparent 8vmax,#22c55e 8.5vmax 13vmax,transparent 13.5vmax),
+radial-gradient(circle at 8% 48%,#15803d 0 15vmax,transparent 15.5vmax),
+radial-gradient(circle at 68% 76%,#0f766e 0 12vmax,transparent 12.5vmax),
+radial-gradient(circle at 38% 22%,#14532d 0 10vmax,transparent 10.5vmax),
+linear-gradient(160deg,var(--bg),color-mix(in srgb,var(--bg),#000 32%))}
+:root[data-theme="white"]{color-scheme:light;--bg:#f2f6f3;--bg:#f2f6f3;--text:#0c150f;--muted:#2f4236;--accent:#15803d;--on-accent:#fff;
+--veil:#fff;--edge:rgba(255,255,255,.7);--solid:#fff;--income:#166534;--expense:#b42318;--pending:#854d0e}
+/* The white theme needs a stronger frost to stay readable. */
+:root[data-theme="white"] .glass{background:color-mix(in srgb,#fff calc(var(--tint) + 45%),transparent)}
+:root{font-size:var(--app-font-size,16px)}
+:root[data-theme="custom"]{color-scheme:dark}
+:root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}

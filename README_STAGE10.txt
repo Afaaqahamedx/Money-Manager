@@ -1,0 +1,1 @@
+MY FINANCE — Stage 10 package. See STAGE10_NOTES.md for deployment, installation, offline testing, update, and recovery instructions. Preserve js/vendor/xlsx.full.min.js from Stage 6 when applying this stage.
